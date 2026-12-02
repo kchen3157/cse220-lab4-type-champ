@@ -1,0 +1,769 @@
+From b452d80fe26f7ff672ccd6289b78d49c1922006b Mon Sep 17 00:00:00 2001
+From: Kyle Chen <kyevchen@ucsc.edu>
+Date: Sun, 29 Nov 2026 17:40:48 -0800
+Subject: [PATCH] Add TYPE_CHAMP data prefetcher (CSE220 Lab 4 championship)
+
+A per-PC L1D prefetcher trained on every load access: misses, hits,
+and first hits on prefetched lines (dl0_miss, dl0_hit, dl0_pref_hit).
+Scarab's stride and stream prefetchers leave dl0_pref_hit NULL, so
+they stop seeing a stream once their prefetches start to hit.
+
+- Constant stride, tracked in 1/16 lines with a max(1 line, |s|/8)
+  tolerance, so fractional strides (mcf's 72 B arcs, line deltas
+  1,1,1,1,1,1,1,2) stay matched. The lookahead window grows with the
+  run of matching deltas, up to 8 strides.
+- Complex stride (IPCP-style): a delta signature indexes a shared
+  256-entry delta prediction table when the stride is not confident.
+- Next-line fallback for PCs with no prediction, gated per PC by a
+  64-entry usefulness tracker.
+- A 256-entry filter of recently issued lines.
+- Evaluated options kept behind parameters and off by default: a far
+  window into the next level, a per-PC accuracy throttle, and stride
+  re-confirmation after a jump.
+
+Submitted configuration (TYPE_CHAMP's defaults are the tuned values):
+  --pref_num_dcache_prefetchers 2
+  --pref_dcache_prefetchers TYPE_CHAMP,DEST_DCACHE,TYPE_STREAM,DEST_DCACHE
+Storage: 22,714 B including TYPE_STREAM (256 KB budget).
+
+The statistics are appended to stream.stat.def because sci collects
+a fixed list of stat files.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/param_files.def                 |   1 +
+ src/prefetcher/pref_champ.c         | 414 ++++++++++++++++++++++++++++
+ src/prefetcher/pref_champ.h         |  90 ++++++
+ src/prefetcher/pref_champ.param.def |  97 +++++++
+ src/prefetcher/pref_champ.param.h   |  36 +++
+ src/prefetcher/pref_common.c        |   1 +
+ src/prefetcher/pref_table.def       |   6 +
+ src/prefetcher/stream.stat.def      |  12 +
+ 8 files changed, 657 insertions(+)
+ create mode 100644 src/prefetcher/pref_champ.c
+ create mode 100644 src/prefetcher/pref_champ.h
+ create mode 100644 src/prefetcher/pref_champ.param.def
+ create mode 100644 src/prefetcher/pref_champ.param.h
+
+diff --git a/src/param_files.def b/src/param_files.def
+index 7f2533b..fb2ccf0 100644
+--- a/src/param_files.def
++++ b/src/param_files.def
+@@ -45,3 +45,4 @@
+ #include "prefetcher/pref_phase.param.def"
+ #include "prefetcher/pref_2dc.param.def"
+ #include "prefetcher/pref_markov.param.def"
++#include "prefetcher/pref_champ.param.def"
+diff --git a/src/prefetcher/pref_champ.c b/src/prefetcher/pref_champ.c
+new file mode 100644
+index 0000000..6779d5a
+--- /dev/null
++++ b/src/prefetcher/pref_champ.c
+@@ -0,0 +1,414 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++/***************************************************************************************
++ * File         : pref_champ.c
++ * Description  : CSE220 Lab 4 championship prefetcher (TYPE_CHAMP).
++ *
++ * Why: Scarab's stride/stream prefetchers never see a demand hit on a line they
++ * prefetched (their dl0_pref_hit hook is NULL), so once they start covering a stream
++ * they stop being trained by it and fall behind; and TYPE_STRIDEPC needs two equal
++ * line deltas in a row, which a stride that is not a multiple of 64 B (mcf's 72 B
++ * arcs: line deltas 1,1,1,1,1,1,1,2) keeps breaking.
++ *
++ * What (all state is per core and per training level; defaults are the submitted
++ * configuration, used as TYPE_CHAMP,DEST_DCACHE next to TYPE_STREAM,DEST_DCACHE):
++ *  - PC table (256 sets x 4 ways = 1024 entries, LRU). Each entry: partial PC tag, last line, a stride
++ *    estimate in 1/16 lines, 2-bit confidence, run length, a delta signature, how far
++ *    ahead its window has been prefetched, and next-line usefulness counters.
++ *  - Trained on every access of its level: misses, hits, and first hits on prefetched
++ *    lines. An entry is allocated on a miss or a prefetched-line hit.
++ *  - Constant-stride class: a delta matches if within max(1 line, |stride|/8) of the
++ *    estimate (same sign); the estimate follows matching deltas with a 1/8 moving
++ *    average, so a 7.5-line stride is tracked as 7.5, not as alternating 7 and 8.
++ *    Strides under 2 lines prefetch every line in the direction; for larger strides a
++ *    predicted position in the middle of a line pair prefetches both lines. With
++ *    confidence >= 2, the PC prefetches up to 4 new positions per access into a window
++ *    of min(8 strides (16 lines if dense), run + 1 strides): the window grows with the
++ *    run of matching deltas, so short streams (string scans) do not overshoot.
++ *  - Complex-stride class (IPCP-style): a signature of the PC's recent deltas indexes
++ *    a shared 256-entry delta prediction table; used when the stride is not confident.
++ *  - Next-line class: a miss of a PC with no stride/signature prediction prefetches the
++ *    next line (objects spanning lines, e.g. xalancbmk). A 64-entry tracker remembers
++ *    which PC prefetched each NL line; a later demand to it credits that PC. After 16
++ *    NL prefetches a PC under 25% useful sends only 1 in 8 (mcf's random node loads).
++ *  - Direct-mapped filter of recently issued lines, so several PCs walking the same
++ *    lines (fields of one struct) do not queue duplicates.
++ *  - Optional, off by default (evaluated, no net gain): a far window into the next level
++ *    (pref_champ_l2_dist, gated by density/run), a per-PC accuracy throttle, and stride
++ *    re-confirmation after a jump (pref_champ_min_run).
++ *
++ * Storage per instance (counting the optional fields too):
++ *   PC entry: valid 1 + tag 12 + last line 42 + stride 16 + conf 2 + run 6 + sig 8
++ *             + near 20 + far 20 + throttle 15 + NL 14 + LRU 2 = 158 bits;
++ *             x1024 entries = 20224 B
++ *   DPT 256 x (delta 7 + conf 2) = 288 B; filters 2 x 256 x 16-bit tags = 1024 B;
++ *   NL tracker 64 x (16-bit tag + 10-bit entry index) = 208 B.  Total 21744 B (~21.2 KB).
++ ***************************************************************************************/
++
++#include "prefetcher/pref_champ.h"
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "globals/assert.h"
++#include "globals/global_defs.h"
++#include "globals/global_types.h"
++#include "globals/global_vars.h"
++#include "globals/utils.h"
++
++#include "debug/debug.param.h"
++#include "debug/debug_macros.h"
++#include "debug/debug_print.h"
++
++#include "core.param.h"
++#include "general.param.h"
++#include "memory/memory.param.h"
++#include "prefetcher/pref.param.h"
++#include "prefetcher/pref_champ.param.h"
++
++#include "prefetcher/pref_common.h"
++
++#include "statistics.h"
++
++#define DEBUG(proc_id, args...) _DEBUG(proc_id, DEBUG_PREF_CHAMP, ##args)
++
++#define CHAMP_FP 16         /* fixed point: 1/16 line */
++#define CHAMP_MAX_DELTA 2047 /* larger jumps restart the entry (16-bit stride field) */
++#define CHAMP_TAG_MASK 0xFFF
++
++typedef enum { CHAMP_MISS, CHAMP_HIT, CHAMP_PREFHIT } Champ_Event;
++
++static champ_prefetchers champ_array;
++static Counter champ_enqueued; /* prefetches accepted by a queue so far */
++
++static Pref_Champ* champ_alloc(HWP* hwp, HWP_Type dest) {
++  Pref_Champ* arr = (Pref_Champ*)calloc(NUM_CORES, sizeof(Pref_Champ));
++  for (uns i = 0; i < NUM_CORES; i++) {
++    Pref_Champ* p = &arr[i];
++    p->hwp_info = hwp->hwp_info;
++    p->type = dest;
++    p->far_type = dest == PREF_TO_DCACHE ? PREF_TO_UMLC : PREF_TO_UL1;
++    p->ip = (Champ_IP_Entry*)calloc(PREF_CHAMP_IP_SETS * PREF_CHAMP_IP_WAYS, sizeof(Champ_IP_Entry));
++    p->dpt = (Champ_DPT_Entry*)calloc(1u << PREF_CHAMP_SIG_BITS, sizeof(Champ_DPT_Entry));
++    p->near_filter = (Addr*)calloc(PREF_CHAMP_FILTER_N, sizeof(Addr));
++    p->far_filter = (Addr*)calloc(PREF_CHAMP_FILTER_N, sizeof(Addr));
++    p->nl_line = (Addr*)calloc(PREF_CHAMP_NL_TRACK_N, sizeof(Addr));
++    p->nl_owner = (uns*)calloc(PREF_CHAMP_NL_TRACK_N, sizeof(uns));
++  }
++  return arr;
++}
++
++void pref_champ_init(HWP* hwp) {
++  if (!pref_hwp_enabled(hwp))
++    return;
++  hwp->hwp_info->enabled = TRUE;
++  ASSERTM(0, PREF_CHAMP_IP_SETS > 0 && PREF_CHAMP_IP_WAYS > 0, "pref_champ: empty PC table\n");
++  ASSERTM(0, PREF_CHAMP_FILTER_N > 0, "pref_champ: empty filter\n");
++  ASSERTM(0, PREF_CHAMP_SIG_BITS > 0 && PREF_CHAMP_SIG_BITS <= 16, "pref_champ: bad signature width\n");
++  if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_DCACHE))
++    champ_array.champ_hwp_core_dcache = champ_alloc(hwp, pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_DCACHE));
++  if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UMLC))
++    champ_array.champ_hwp_core_umlc = champ_alloc(hwp, pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UMLC));
++  if (pref_hwp_instance_enabled(hwp, PREF_TRAIN_LEVEL_UL1))
++    champ_array.champ_hwp_core_ul1 = champ_alloc(hwp, pref_hwp_instance_dest(hwp, PREF_TRAIN_LEVEL_UL1));
++}
++
++static inline uns champ_filter_idx(Addr line) {
++  return (uns)((line ^ (line >> 8) ^ (line >> 16)) % PREF_CHAMP_FILTER_N);
++}
++
++/* Queue one prefetch. TRUE: issued, filtered, or skipped (the caller moves on);
++   FALSE: the destination queue refused it (the caller stops and retries later). */
++static Flag champ_issue(Pref_Champ* p, uns8 proc_id, HWP_Type dest, Addr* filter, Addr base_line, int64 target,
++                        Stat_Enum issued_stat) {
++  if (target <= 0)
++    return TRUE;
++  Addr line = (Addr)target;
++  /* line indices carry the core id in their top bits: never wrap into another core */
++  if ((line >> (58 - LOG2(DCACHE_LINE_SIZE))) != proc_id)
++    return TRUE;
++  if (!PREF_CHAMP_CROSS_PAGE && (line >> (12 - LOG2(DCACHE_LINE_SIZE))) != (base_line >> (12 - LOG2(DCACHE_LINE_SIZE))))
++    return TRUE;
++  uns idx = champ_filter_idx(line);
++  if (filter[idx] == line) {
++    STAT_EVENT(proc_id, PREF_CHAMP_FILTERED);
++    return TRUE;
++  }
++  if (!pref_addto_dest_req_queue(proc_id, dest, line, p->hwp_info->id)) {
++    STAT_EVENT(proc_id, PREF_CHAMP_QUEUE_FULL);
++    return FALSE;
++  }
++  filter[idx] = line;
++  champ_enqueued++;
++  STAT_EVENT(proc_id, issued_stat);
++  return TRUE;
++}
++
++/* Issue up to `degree` new stride positions in (max(*ahead_fp, start_fp), window_fp],
++   positions measured in 1/16 lines ahead of the entry's last line. */
++static void champ_window(Pref_Champ* p, uns8 proc_id, Champ_IP_Entry* e, int* ahead_fp, int start_fp, int window_fp,
++                         uns degree, HWP_Type dest, Addr* filter, Stat_Enum issued_stat) {
++  int dir = e->stride_fp > 0 ? 1 : -1;
++  int abs_s = abs(e->stride_fp);
++  Flag dense = abs_s < (int)(PREF_CHAMP_DENSE_MAX * CHAMP_FP);
++  int step = dense ? CHAMP_FP : abs_s;
++  int pos = MAX2(*ahead_fp, start_fp);
++  int64 base = (int64)e->last_line;
++
++  for (uns n = 0; n < degree; n++) {
++    int next = pos + step;
++    if (next > window_fp)
++      break;
++    int whole = next / CHAMP_FP, frac = next % CHAMP_FP;
++    Flag ok;
++    if (dense || !PREF_CHAMP_PAIR || frac < CHAMP_FP / 4 || frac > 3 * CHAMP_FP / 4) {
++      int k = (next + CHAMP_FP / 2) / CHAMP_FP;
++      ok = champ_issue(p, proc_id, dest, filter, e->last_line, base + dir * (int64)k, issued_stat);
++    } else {
++      ok = champ_issue(p, proc_id, dest, filter, e->last_line, base + dir * (int64)whole, issued_stat) &&
++           champ_issue(p, proc_id, dest, filter, e->last_line, base + dir * (int64)(whole + 1), issued_stat);
++    }
++    if (!ok)
++      break;
++    pos = next;
++  }
++  *ahead_fp = MAX2(*ahead_fp, pos);
++}
++
++static inline uns champ_sig_next(uns sig, int delta) {
++  return ((sig << 1) ^ ((uns)delta & 0x7F)) & ((1u << PREF_CHAMP_SIG_BITS) - 1);
++}
++
++/* Next-line prefetch for a PC with no prediction; with gating, a PC whose NL lines rarely get
++   used sends only one in eight (to keep measuring). */
++static void champ_next_line(Pref_Champ* p, uns8 proc_id, Champ_IP_Entry* e, Addr line) {
++  if (PREF_CHAMP_NL_GATE && e->nl_off && (e->nl_skip++ & 7))
++    return;
++  Counter before = champ_enqueued;
++  champ_issue(p, proc_id, p->type, p->near_filter, line, (int64)line + 1, PREF_CHAMP_ISSUE_NL);
++  if (!PREF_CHAMP_NL_GATE || champ_enqueued == before)
++    return;
++  uns slot = (uns)((line + 1) % PREF_CHAMP_NL_TRACK_N);
++  p->nl_line[slot] = line + 1;
++  p->nl_owner[slot] = (uns)(e - p->ip);
++  if (++e->nl_issued >= 16) {
++    e->nl_off = e->nl_useful * 4 < e->nl_issued;
++    e->nl_issued = e->nl_useful = 0;
++  }
++}
++
++static void champ_train(Pref_Champ* p, uns8 proc_id, Addr lineAddr, Addr loadPC, Champ_Event event) {
++  if (!p || loadPC == 0)
++    return;
++  STAT_EVENT(proc_id, PREF_CHAMP_TRAIN);
++
++  Addr line = lineAddr >> LOG2(DCACHE_LINE_SIZE);
++  /* a demand to a line NL-prefetched recently (a hit on it, or a miss merging into it) */
++  if (PREF_CHAMP_NL_GATE && event != CHAMP_HIT) {
++    uns slot = (uns)(line % PREF_CHAMP_NL_TRACK_N);
++    if (p->nl_line[slot] == line) {
++      p->ip[p->nl_owner[slot]].nl_useful++;
++      p->nl_line[slot] = 0;
++    }
++  }
++  Addr h = loadPC ^ (loadPC >> 7) ^ (loadPC >> 15);
++  uns set = (uns)(h % PREF_CHAMP_IP_SETS);
++  Addr tag = (h / PREF_CHAMP_IP_SETS) & CHAMP_TAG_MASK;
++  Champ_IP_Entry* ways = &p->ip[set * PREF_CHAMP_IP_WAYS];
++  Champ_IP_Entry* e = NULL;
++  for (uns w = 0; w < PREF_CHAMP_IP_WAYS; w++) {
++    if (ways[w].valid && ways[w].tag == tag) {
++      e = &ways[w];
++      break;
++    }
++  }
++
++  if (!e) {
++    if (event == CHAMP_HIT && !PREF_CHAMP_ALLOC_ON_HIT)
++      return;
++    Champ_IP_Entry* v = NULL;
++    for (uns w = 0; w < PREF_CHAMP_IP_WAYS; w++) {
++      if (!ways[w].valid) {
++        v = &ways[w];
++        break;
++      }
++      if (!v || ways[w].lru < v->lru)
++        v = &ways[w];
++    }
++    memset(v, 0, sizeof(*v));
++    v->valid = TRUE;
++    v->tag = tag;
++    v->last_line = line;
++    v->lru = cycle_count;
++    STAT_EVENT(proc_id, PREF_CHAMP_ALLOC);
++    return;
++  }
++
++  e->lru = cycle_count;
++  if (event == CHAMP_PREFHIT)
++    e->useful++;
++  int64 delta64 = (int64)line - (int64)e->last_line;
++  if (delta64 == 0)
++    return; /* same line: nothing new to learn */
++  if (delta64 > CHAMP_MAX_DELTA || delta64 < -CHAMP_MAX_DELTA) {
++    e->last_line = line;
++    e->stride_fp = 0;
++    e->conf = 0;
++    e->sig = 0;
++    e->near_fp = e->far_fp = 0;
++    e->issued = e->useful = e->level = 0;
++    return;
++  }
++  int delta = (int)delta64;
++
++  /* constant-stride class */
++  Flag match = FALSE;
++  if (e->stride_fp != 0 && (delta > 0) == (e->stride_fp > 0)) {
++    int diff = abs(delta * CHAMP_FP - e->stride_fp);
++    int tol = PREF_CHAMP_TOLERANCE ? MAX2(CHAMP_FP, abs(e->stride_fp) / 8) : 0;
++    match = diff <= tol;
++  }
++  if (match) {
++    e->conf = MIN2(e->conf + 1, 3);
++    e->run = MIN2(e->run + 1, 63);
++    e->stride_fp += (delta * CHAMP_FP - e->stride_fp) / 8;
++    if (e->stride_fp == 0)
++      e->stride_fp = delta > 0 ? 1 : -1;
++    int adv = abs(delta) * CHAMP_FP;
++    e->near_fp = MAX2(e->near_fp - adv, 0);
++    e->far_fp = MAX2(e->far_fp - adv, 0);
++  } else {
++    e->run = 0;
++    if (e->conf > 0)
++      e->conf--;
++    if (e->conf == 0)
++      e->stride_fp = delta * CHAMP_FP;
++    e->near_fp = e->far_fp = 0;
++  }
++
++  /* complex-stride class: train the shared delta table under the old signature */
++  Flag small = delta >= -64 && delta <= 63;
++  if (PREF_CHAMP_CPLX) {
++    if (small) {
++      Champ_DPT_Entry* d = &p->dpt[e->sig];
++      if (d->delta == delta)
++        d->conf = MIN2(d->conf + 1, 3);
++      else if (d->conf > 0)
++        d->conf--;
++      else
++        d->delta = delta;
++      e->sig = champ_sig_next(e->sig, delta);
++    } else {
++      e->sig = 0;
++    }
++  }
++  e->last_line = line;
++
++  if (e->conf >= PREF_CHAMP_CS_THRESH && e->run < PREF_CHAMP_MIN_RUN) {
++    /* confident stride, but not yet re-confirmed since the last jump: wait */
++  } else if (e->conf >= PREF_CHAMP_CS_THRESH) {
++    STAT_EVENT(proc_id, PREF_CHAMP_CS_TRIGGER);
++    int abs_s = abs(e->stride_fp);
++    Flag dense = abs_s < (int)(PREF_CHAMP_DENSE_MAX * CHAMP_FP);
++    int unit = dense ? (int)(PREF_CHAMP_DENSE_SCALE * CHAMP_FP) : abs_s;
++    int near_win = ((int)PREF_CHAMP_L1_DIST * unit) >> MIN2(e->level, 1);
++    if (PREF_CHAMP_RAMP_BASE)
++      near_win = MIN2(near_win, (int)(e->run + PREF_CHAMP_RAMP_BASE) * (dense ? CHAMP_FP : abs_s));
++    int far_win = ((int)PREF_CHAMP_L2_DIST * unit) >> MIN2(e->level, 1);
++    Counter before = champ_enqueued;
++    if (!PREF_CHAMP_THROTTLE || e->level < 2 || (e->thr_skip++ & 7) == 0)
++      champ_window(p, proc_id, e, &e->near_fp, 0, near_win, PREF_CHAMP_L1_DEGREE, p->type, p->near_filter,
++                   PREF_CHAMP_ISSUE_NEAR);
++    e->issued += (uns)(champ_enqueued - before);
++    if (PREF_CHAMP_THROTTLE && e->issued >= 16) {
++      if (e->useful * 4 < e->issued)
++        e->level = MIN2(e->level + 1, 2);
++      else if (e->useful * 5 > e->issued * 3 && e->level > 0)
++        e->level--;
++      e->issued = e->useful = 0;
++    }
++    if (!PREF_CHAMP_THROTTLE)
++      e->level = 0;
++    Flag far_ok = (!PREF_CHAMP_FAR_DENSE_ONLY || dense) && (!PREF_CHAMP_FAR_SPARSE_ONLY || !dense) &&
++                  e->run >= PREF_CHAMP_FAR_MIN_RUN;
++    if (far_ok && far_win > near_win && p->far_type != p->type && e->level < 2)
++      champ_window(p, proc_id, e, &e->far_fp, near_win, far_win, PREF_CHAMP_L2_DEGREE, p->far_type, p->far_filter,
++                   PREF_CHAMP_ISSUE_FAR);
++  } else if (PREF_CHAMP_CPLX && small) {
++    uns sig = e->sig;
++    int64 pos = (int64)line;
++    Flag any = FALSE;
++    for (uns n = 0; n < PREF_CHAMP_CPLX_DEGREE; n++) {
++      Champ_DPT_Entry* d = &p->dpt[sig];
++      if (d->conf < PREF_CHAMP_CPLX_THRESH || d->delta == 0)
++        break;
++      pos += d->delta;
++      if (!champ_issue(p, proc_id, p->type, p->near_filter, line, pos, PREF_CHAMP_ISSUE_CPLX))
++        break;
++      sig = champ_sig_next(sig, d->delta);
++      any = TRUE;
++    }
++    if (any)
++      STAT_EVENT(proc_id, PREF_CHAMP_CPLX_TRIGGER);
++    else if (PREF_CHAMP_NL && event == CHAMP_MISS)
++      champ_next_line(p, proc_id, e, line);
++  } else if (PREF_CHAMP_NL && event == CHAMP_MISS) {
++    champ_next_line(p, proc_id, e, line);
++  }
++}
++
++/* DCACHE (L1D) training: the dl0 dispatcher carries no proc_id (single core). */
++void pref_champ_dl0_miss(Addr lineAddr, Addr loadPC) {
++  if (champ_array.champ_hwp_core_dcache)
++    champ_train(&champ_array.champ_hwp_core_dcache[0], 0, lineAddr, loadPC, CHAMP_MISS);
++}
++
++void pref_champ_dl0_hit(Addr lineAddr, Addr loadPC) {
++  if (champ_array.champ_hwp_core_dcache)
++    champ_train(&champ_array.champ_hwp_core_dcache[0], 0, lineAddr, loadPC, CHAMP_HIT);
++}
++
++void pref_champ_dl0_prefhit(Addr lineAddr, Addr loadPC) {
++  if (champ_array.champ_hwp_core_dcache)
++    champ_train(&champ_array.champ_hwp_core_dcache[0], 0, lineAddr, loadPC, CHAMP_PREFHIT);
++}
++
++/* MLC training: a demand hit on a prefetched MLC line also reports a plain hit. */
++void pref_champ_umlc_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (champ_array.champ_hwp_core_umlc)
++    champ_train(&champ_array.champ_hwp_core_umlc[proc_id], proc_id, lineAddr, loadPC, CHAMP_MISS);
++}
++
++void pref_champ_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (champ_array.champ_hwp_core_umlc)
++    champ_train(&champ_array.champ_hwp_core_umlc[proc_id], proc_id, lineAddr, loadPC, CHAMP_HIT);
++}
++
++void pref_champ_ul1_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (champ_array.champ_hwp_core_ul1)
++    champ_train(&champ_array.champ_hwp_core_ul1[proc_id], proc_id, lineAddr, loadPC, CHAMP_MISS);
++}
++
++void pref_champ_ul1_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist) {
++  if (champ_array.champ_hwp_core_ul1)
++    champ_train(&champ_array.champ_hwp_core_ul1[proc_id], proc_id, lineAddr, loadPC, CHAMP_HIT);
++}
+diff --git a/src/prefetcher/pref_champ.h b/src/prefetcher/pref_champ.h
+new file mode 100644
+index 0000000..8534381
+--- /dev/null
++++ b/src/prefetcher/pref_champ.h
+@@ -0,0 +1,90 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++/***************************************************************************************
++ * File         : pref_champ.h
++ * Description  : CSE220 Lab 4 championship prefetcher (TYPE_CHAMP).
++ *                Per-PC stride prefetcher trained on every access of its level
++ *                (miss, hit, prefetched-line hit), with fractional-stride tolerance,
++ *                a delta-signature fallback, and a two-level (near/far) lookahead.
++ ***************************************************************************************/
++#ifndef __PREF_CHAMP_H__
++#define __PREF_CHAMP_H__
++
++#include "pref_common.h"
++
++typedef struct Champ_IP_Entry_Struct {
++  Flag valid;
++  Addr tag;        // partial PC tag
++  Addr last_line;  // line index of this PC's last access
++  int stride_fp;   // stride estimate in 1/16 lines (signed)
++  uns conf;        // 2-bit stride confidence
++  uns sig;         // delta signature (complex-stride class)
++  int near_fp;     // near window already prefetched, 1/16 lines ahead of last_line
++  int far_fp;      // far window already prefetched, 1/16 lines ahead of last_line
++  uns issued;      // near prefetches issued since the last throttle decision
++  uns useful;      // prefetched-line hits by this PC since then
++  uns level;       // throttle level: 1 halves the window, 2 also issues for only 1 trigger in 8
++  uns thr_skip;    // sampling counter for throttle level 2
++  uns run;         // consecutive stride matches (saturating)
++  uns nl_issued;   // next-line prefetches since the last NL decision
++  uns nl_useful;   // of those, lines that later got a prefetch hit
++  Flag nl_off;     // NL judged useless for this PC (sampled 1 in 8)
++  uns nl_skip;
++  Counter lru;
++} Champ_IP_Entry;
++
++typedef struct Champ_DPT_Entry_Struct {
++  int delta;  // predicted next delta (lines)
++  uns conf;   // 2-bit confidence
++} Champ_DPT_Entry;
++
++typedef struct Pref_Champ_Struct {
++  HWP_Info* hwp_info;
++  HWP_Type type;      // near destination (the instance's DEST_ token)
++  HWP_Type far_type;  // far destination (one level further from the core)
++  Champ_IP_Entry* ip;
++  Champ_DPT_Entry* dpt;
++  Addr* near_filter;
++  Addr* far_filter;
++  Addr* nl_line;   // NL tracker: recently NL-prefetched lines ...
++  uns* nl_owner;    // ... and the PC-table entry that issued each
++} Pref_Champ;
++
++typedef struct {
++  Pref_Champ* champ_hwp_core_dcache;
++  Pref_Champ* champ_hwp_core_umlc;
++  Pref_Champ* champ_hwp_core_ul1;
++} champ_prefetchers;
++
++/*************************************************************/
++/* HWP Interface */
++void pref_champ_init(HWP* hwp);
++
++void pref_champ_dl0_miss(Addr lineAddr, Addr loadPC);
++void pref_champ_dl0_hit(Addr lineAddr, Addr loadPC);
++void pref_champ_dl0_prefhit(Addr lineAddr, Addr loadPC);
++void pref_champ_umlc_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++void pref_champ_umlc_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++void pref_champ_ul1_miss(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++void pref_champ_ul1_hit(uns8 proc_id, Addr lineAddr, Addr loadPC, uns32 global_hist);
++
++#endif /*  __PREF_CHAMP_H__*/
+diff --git a/src/prefetcher/pref_champ.param.def b/src/prefetcher/pref_champ.param.def
+new file mode 100644
+index 0000000..b36b4a8
+--- /dev/null
++++ b/src/prefetcher/pref_champ.param.def
+@@ -0,0 +1,97 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy of
++ * this software and associated documentation files (the "Software"), to deal in
++ * the Software without restriction, including without limitation the rights to
++ * use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++ * of the Software, and to permit persons to whom the Software is furnished to do
++ * so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in all
++ * copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++/* -*- Mode: c -*- */
++
++/* CSE220 Lab 4 championship prefetcher (TYPE_CHAMP): a per-PC stride prefetcher that
++   trains on every access of its level (misses, hits, and hits on prefetched lines),
++   tolerates strides that are not a whole number of lines, falls back to a per-PC
++   delta-signature predictor, and sends near prefetches to its own level and far ones
++   to the MLC.
++
++   DEF_PARAM(  Option, Variable Name, Type, Function, Default Value, Const) */
++
++DEF_PARAM(debug_pref_champ          , DEBUG_PREF_CHAMP          , Flag , Flag , FALSE ,  )
++
++/* PC table: sets x ways (1024 entries: 256 lost cactuBSSN's many streaming loads; 2K/4K were no better) */
++DEF_PARAM(pref_champ_ip_sets        , PREF_CHAMP_IP_SETS        , uns  , uns  , 256   ,  )
++DEF_PARAM(pref_champ_ip_ways        , PREF_CHAMP_IP_WAYS        , uns  , uns  , 4     ,  )
++/* Allocate a PC entry on a plain hit too (not only on a miss or a prefetched-line hit) */
++DEF_PARAM(pref_champ_alloc_on_hit   , PREF_CHAMP_ALLOC_ON_HIT   , Flag , Flag , FALSE ,  )
++
++/* Constant-stride class: confidence (2-bit) needed to prefetch */
++DEF_PARAM(pref_champ_cs_thresh      , PREF_CHAMP_CS_THRESH      , uns  , uns  , 2     ,  )
++/* A delta matches the stride if within max(1 line, stride/8) of it */
++DEF_PARAM(pref_champ_tolerance      , PREF_CHAMP_TOLERANCE      , Flag , Flag , TRUE  ,  )
++/* Strides below this many lines prefetch every line in the direction (dense) */
++DEF_PARAM(pref_champ_dense_max      , PREF_CHAMP_DENSE_MAX      , uns  , uns  , 2     ,  )
++/* For sparse strides, also prefetch the neighbouring line when the predicted position is
++   not near a line boundary-free point (fraction in [1/4, 3/4]) */
++DEF_PARAM(pref_champ_pair           , PREF_CHAMP_PAIR           , Flag , Flag , TRUE  ,  )
++
++/* Near window (to the instance's own destination), in strides ahead, and per-access degree */
++DEF_PARAM(pref_champ_l1_dist        , PREF_CHAMP_L1_DIST        , uns  , uns  , 8     ,  )
++DEF_PARAM(pref_champ_l1_degree      , PREF_CHAMP_L1_DEGREE      , uns  , uns  , 4     ,  )
++/* Far window (to the MLC), in strides ahead; 0 disables far prefetching (the default: in the
++   lab4 runs it cost DRAM bandwidth on short or irregular streams more than it gained) */
++DEF_PARAM(pref_champ_l2_dist        , PREF_CHAMP_L2_DIST        , uns  , uns  , 0     ,  )
++DEF_PARAM(pref_champ_l2_degree      , PREF_CHAMP_L2_DEGREE      , uns  , uns  , 4     ,  )
++/* Dense strides: windows are scaled by this many lines per stride step */
++DEF_PARAM(pref_champ_dense_scale    , PREF_CHAMP_DENSE_SCALE    , uns  , uns  , 2     ,  )
++
++/* Complex-stride (delta signature) class */
++DEF_PARAM(pref_champ_cplx           , PREF_CHAMP_CPLX           , Flag , Flag , TRUE  ,  )
++DEF_PARAM(pref_champ_sig_bits       , PREF_CHAMP_SIG_BITS       , uns  , uns  , 8     ,  )
++DEF_PARAM(pref_champ_cplx_thresh    , PREF_CHAMP_CPLX_THRESH    , uns  , uns  , 2     ,  )
++DEF_PARAM(pref_champ_cplx_degree    , PREF_CHAMP_CPLX_DEGREE    , uns  , uns  , 4     ,  )
++
++/* Recently-issued filters (direct-mapped, per destination) */
++DEF_PARAM(pref_champ_filter_n       , PREF_CHAMP_FILTER_N       , uns  , uns  , 256   ,  )
++
++/* Allow prefetches to cross a 4KB page */
++DEF_PARAM(pref_champ_cross_page     , PREF_CHAMP_CROSS_PAGE     , Flag , Flag , TRUE  ,  )
++
++/* Per-PC accuracy throttle: after 16 near prefetches, below 25% prefetched-line hits by the PC
++   raises its level (1: half window; 2: also only 1 stride trigger in 8 issues, no far window),
++   above 60% lowers it */
++DEF_PARAM(pref_champ_throttle       , PREF_CHAMP_THROTTLE       , Flag , Flag , FALSE ,  )
++/* Next-line prefetch on a miss of a PC with no stride/signature prediction */
++DEF_PARAM(pref_champ_nl             , PREF_CHAMP_NL             , Flag , Flag , TRUE  ,  )
++
++/* Far window gating: only for dense strides (if set), and only once the PC has matched its
++   stride this many times in a row (0: no run requirement) */
++DEF_PARAM(pref_champ_far_dense_only , PREF_CHAMP_FAR_DENSE_ONLY , Flag , Flag , FALSE ,  )
++DEF_PARAM(pref_champ_far_min_run    , PREF_CHAMP_FAR_MIN_RUN    , uns  , uns  , 0     ,  )
++
++/* Ramp: the near window is at most (run + pref_champ_ramp_base) stride steps (one line per step
++   for dense strides), so short streams do not overshoot; 0 disables the ramp */
++DEF_PARAM(pref_champ_ramp_base      , PREF_CHAMP_RAMP_BASE      , uns  , uns  , 1     ,  )
++
++/* Far window only for sparse strides (>= dense_max lines) */
++DEF_PARAM(pref_champ_far_sparse_only, PREF_CHAMP_FAR_SPARSE_ONLY, Flag , Flag , FALSE ,  )
++/* Per-PC next-line gating: after 16 NL prefetches, a PC below 25% useful sends only 1 in 8 */
++DEF_PARAM(pref_champ_nl_gate        , PREF_CHAMP_NL_GATE        , Flag , Flag , TRUE  ,  )
++DEF_PARAM(pref_champ_nl_track_n     , PREF_CHAMP_NL_TRACK_N     , uns  , uns  , 64    ,  )
++
++/* Stride prefetches need this many matching deltas since the PC's last mismatch (jump), so a
++   PC whose short runs start at random places (xz's match-compare loops) does not prefetch
++   past each new start before its stride is confirmed there */
++DEF_PARAM(pref_champ_min_run        , PREF_CHAMP_MIN_RUN        , uns  , uns  , 0     ,  )
+diff --git a/src/prefetcher/pref_champ.param.h b/src/prefetcher/pref_champ.param.h
+new file mode 100644
+index 0000000..5797cab
+--- /dev/null
++++ b/src/prefetcher/pref_champ.param.h
+@@ -0,0 +1,36 @@
++/* Copyright 2020 HPS/SAFARI Research Groups
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ * AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#ifndef __PREF_CHAMP_PARAM_H__
++#define __PREF_CHAMP_PARAM_H__
++
++#include "globals/global_types.h"
++
++/**************************************************************************************/
++/* extern all of the variables defined in core.param.def */
++
++#define DEF_PARAM(name, variable, type, func, def, const) extern const type variable;
++#include "pref_champ.param.def"
++#undef DEF_PARAM
++
++/**************************************************************************************/
++
++#endif
+diff --git a/src/prefetcher/pref_common.c b/src/prefetcher/pref_common.c
+index ff40f24..d49417d 100644
+--- a/src/prefetcher/pref_common.c
++++ b/src/prefetcher/pref_common.c
+@@ -56,6 +56,7 @@
+ #include "prefetcher/fdip.h"
+ #include "prefetcher/l2l1pref.h"
+ #include "prefetcher/pref_2dc.h"
++#include "prefetcher/pref_champ.h"
+ #include "prefetcher/pref_ghb.h"
+ #include "prefetcher/pref_markov.h"
+ #include "prefetcher/pref_phase.h"
+diff --git a/src/prefetcher/pref_table.def b/src/prefetcher/pref_table.def
+index d6573bb..c51131d 100644
+--- a/src/prefetcher/pref_table.def
++++ b/src/prefetcher/pref_table.def
+@@ -84,6 +84,12 @@ HWP pref_table [] = {
+           pref_markov_umlc_miss,        		NULL,  	pref_markov_umlc_prefhit,   		
+ 	    pref_markov_ul1_miss, 		NULL,    pref_markov_ul1_prefhit  , NULL, NULL   }, 
+ 
++    { "champ",  NULL,   		pref_champ_init,  	NULL,
++                  NULL,
++	 	  pref_champ_dl0_miss,	pref_champ_dl0_hit,   	pref_champ_dl0_prefhit,
++          pref_champ_umlc_miss,  pref_champ_umlc_hit,  	NULL,
++	    pref_champ_ul1_miss, 	pref_champ_ul1_hit,    NULL  , NULL, NULL   },
++
+     { NULL,  NULL,   		NULL,    		NULL,
+                   NULL,
+ 		  NULL,        		NULL,      		NULL,      
+diff --git a/src/prefetcher/stream.stat.def b/src/prefetcher/stream.stat.def
+index 8faf992..a52ed35 100644
+--- a/src/prefetcher/stream.stat.def
++++ b/src/prefetcher/stream.stat.def
+@@ -210,3 +210,15 @@ DEF_STAT(CORE_CUM_STREAM_TRAIN_HITS_90        , COUNT,  NO_RATIO)
+ DEF_STAT(CORE_CUM_STREAM_TRAIN_HITS_100_P     , DIST,   NO_RATIO)
+ 
+ DEF_STAT(CORE_STREAM_TRAIN_CREATE              ,COUNT,    NO_RATIO)
++
++     // CSE220 Lab 4 championship prefetcher (TYPE_CHAMP)
++DEF_STAT(PREF_CHAMP_TRAIN                 ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_ALLOC                 ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_CS_TRIGGER            ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_CPLX_TRIGGER          ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_ISSUE_NEAR            ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_ISSUE_FAR             ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_ISSUE_CPLX            ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_ISSUE_NL              ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_FILTERED              ,COUNT,     NO_RATIO)
++DEF_STAT(PREF_CHAMP_QUEUE_FULL            ,COUNT,     NO_RATIO)
+-- 
+2.43.0
+
